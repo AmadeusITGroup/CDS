@@ -35,6 +35,7 @@ type mockContainerOps struct {
 	lastDeleted string
 	lastRenamed []string
 	lastExecCmd string
+	execScripts []string
 	lastDeploy  deployContainerSpec
 	progress    []deployProgress
 }
@@ -77,6 +78,12 @@ func (m *mockContainerOps) RenameContainer(name, newName string) error {
 
 func (m *mockContainerOps) ExecuteInContainer(_ context.Context, containerName, command, user string) (string, int, error) {
 	m.lastExecCmd = command
+	return m.execOutput, m.execCode, m.execErr
+}
+
+func (m *mockContainerOps) ExecuteScriptInContainer(_ context.Context, containerName, script, user string) (string, int, error) {
+	m.lastExecCmd = script
+	m.execScripts = append(m.execScripts, script)
 	return m.execOutput, m.execCode, m.execErr
 }
 
@@ -682,6 +689,8 @@ func TestDeployContainerRejectsMalformedConfigTypes(t *testing.T) {
 		"array postCreate":    `{"image":"ubuntu:24.04","postCreateCommand":["echo","hi"]}`,
 		"array initializeCmd": `{"image":"ubuntu:24.04","initializeCommand":["echo","hi"]}`,
 		"non-string image":    `{"image":123}`,
+		"false orchestration": `{"image":"ubuntu:24.04","orchestration":false}`,
+		"false registry":      `{"image":"ubuntu:24.04","orchestration":{"engine":"kind","registry":false}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			ops := &mockContainerOps{}

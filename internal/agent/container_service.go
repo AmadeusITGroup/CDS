@@ -54,6 +54,8 @@ func (s *containerServiceServer) StartContainer(ctx context.Context, req *cdspb.
 	if err := s.core.containerOps().StartContainer(req.GetContainerName()); err != nil {
 		return nil, status.Errorf(codes.Internal, "start container %s: %v", req.GetContainerName(), err)
 	}
+	// a rebuild while it was stopped left it the old kubeconfig and CA (CDS-111)
+	s.core.redecorateContainer(ctx, req.GetContainerName(), nil)
 	return &cdspb.StartContainerResponse{Output: fmt.Sprintf("Container %s started", req.GetContainerName())}, nil
 }
 
@@ -83,9 +85,12 @@ func (s *containerServiceServer) DeleteContainer(ctx context.Context, req *cdspb
 	if err := s.core.containerOps().DeleteContainer(req.GetContainerName()); err != nil {
 		return nil, status.Errorf(codes.Internal, "delete container %s: %v", req.GetContainerName(), err)
 	}
+	gone, _ := s.core.deployments().load(req.GetContainerName())
 	if err := s.core.deployments().remove(req.GetContainerName()); err != nil {
 		return nil, status.Errorf(codes.Internal, "delete deployment of %s: %v", req.GetContainerName(), err)
 	}
+	// its mirrors must not stay on the nodes (CDS-113)
+	s.core.pruneMirrorsOfGone(ctx, req.GetContainerName(), gone.GetDevcontainerConfig())
 	if req.GetProjectName() != cg.EmptyStr {
 		if err := s.deleteProjectStaging(req.GetProjectName()); err != nil {
 			return nil, status.Errorf(codes.Internal, "delete staged artifacts of project %s: %v", req.GetProjectName(), err)
@@ -162,14 +167,34 @@ func (s *containerServiceServer) DeployContainer(req *cdspb.DeployContainerReque
 		return err
 	}
 
-	result, err := s.core.containerOps().DeployContainer(stream.Context(), spec, func(progress deployProgress) error {
+	// When the devcontainer requests orchestration, ensure the cluster and
+	// registry (concurrently) and resolve the material decorated into the
+	// container, before deploying it.
+	report := func(progress deployProgress) error {
 		return sendDeployProgress(stream, progress.phase, progress.message)
-	})
+	}
+	restoreMirrors := func() {}
+	if spec.orchestration.Requested {
+		// until recorded, other deploys must keep this one's mirrors (CDS-108)
+		defer s.core.trackDeployment(req.GetContainerName(), spec.orchestration)()
+		// a failed deploy must not leave its mirrors on the nodes (CDS-109)
+		restoreMirrors = func() { s.core.restoreMirrors(stream.Context(), req.GetContainerName(), report) }
+		decorated, decErr := s.ensureAndResolveDecoration(stream.Context(), spec, report)
+		if decErr != nil {
+			restoreMirrors()
+			return sendDeployResponse(stream, deployContainerResult{containerName: req.GetContainerName()}, decErr)
+		}
+		spec = decorated
+	}
+
+	result, err := s.core.containerOps().DeployContainer(stream.Context(), spec, report)
 	if err == nil {
 		if errRecord := s.core.deployments().save(req); errRecord != nil {
 			// the container is deployed, it just can't be rebuilt by the agent
 			clog.Warn(fmt.Sprintf("Failed to record deployment of %s, it won't be rebuildable", req.GetContainerName()), errRecord)
 		}
+	} else {
+		restoreMirrors()
 	}
 	return sendDeployResponse(stream, result, err)
 }
@@ -189,6 +214,7 @@ func (s *containerServiceServer) RebuildContainer(ctx context.Context, req *cdsp
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "load deployment of %s: %v", req.GetContainerName(), err)
 	}
+	recordedConfig := deployReq.GetDevcontainerConfig()
 	deployReq.OverrideImageTag = req.GetOverrideImageTag()
 	if len(req.GetDevcontainerConfig()) > 0 {
 		deployReq.DevcontainerConfig = req.GetDevcontainerConfig()
@@ -200,22 +226,48 @@ func (s *containerServiceServer) RebuildContainer(ctx context.Context, req *cdsp
 	}
 
 	response := &cdspb.RebuildContainerResponse{ContainerName: req.GetContainerName()}
+
+	// Ensure the cluster/registry (and resolve the decoration material) before
+	// rebuilding, same as DeployContainer, so a rebuilt container is wired into
+	// orchestration too.
+	report := func(progress deployProgress) error {
+		clog.Debug(fmt.Sprintf("Rebuilding %s [%s]: %s", req.GetContainerName(), progress.phase, progress.message))
+		return nil
+	}
+	restoreMirrors := func() {}
+	if spec.orchestration.Requested {
+		// until recorded, other deploys must keep this one's mirrors (CDS-108)
+		defer s.core.trackDeployment(req.GetContainerName(), spec.orchestration)()
+		// a failed rebuild must not leave its mirrors on the nodes (CDS-109)
+		restoreMirrors = func() { s.core.restoreMirrors(ctx, req.GetContainerName(), report) }
+		decorated, decErr := s.ensureAndResolveDecoration(ctx, spec, report)
+		if decErr != nil {
+			restoreMirrors()
+			response.Error = boundedHead(decErr.Error())
+			return response, nil
+		}
+		spec = decorated
+	}
+
 	if err := s.core.containerOps().DeleteContainer(req.GetContainerName()); err != nil {
+		restoreMirrors()
 		response.Error = cerr.AppendErrorFmt("failed to delete container %s", err, req.GetContainerName()).Error()
 		return response, nil
 	}
 
-	result, err := s.core.containerOps().DeployContainer(ctx, spec, func(progress deployProgress) error {
-		clog.Debug(fmt.Sprintf("Rebuilding %s [%s]: %s", req.GetContainerName(), progress.phase, progress.message))
-		return nil
-	})
+	result, err := s.core.containerOps().DeployContainer(ctx, spec, report)
 	response.Output = result.output
 	if err != nil {
+		restoreMirrors()
 		response.Error = boundedHead(err.Error())
 		return response, nil
 	}
 	if errRecord := s.core.deployments().save(deployReq); errRecord != nil {
 		clog.Warn(fmt.Sprintf("Failed to record deployment of %s", req.GetContainerName()), errRecord)
+	}
+	if !spec.orchestration.Requested {
+		// rebuilt without orchestration: its old mirrors must go (CDS-113)
+		s.core.pruneMirrorsOfGone(ctx, req.GetContainerName(), recordedConfig)
 	}
 	return response, nil
 }
@@ -248,6 +300,7 @@ func (s *containerServiceServer) deploySpec(req *cdspb.DeployContainerRequest) (
 		containerName: req.GetContainerName(),
 		labels:        labels,
 		config:        config,
+		orchestration: config.OrchestrationConfig(),
 		resourceProvider: stagingResourceProvider{
 			stagingDir:  s.core.stagingDir(),
 			projectName: req.GetProjectName(),
@@ -316,6 +369,9 @@ func validateConfigTypes(config *containerconf.Config) error {
 				return status.Errorf(codes.InvalidArgument, "%s must be a string, got %T", key, config.Get(key))
 			}
 		}
+	}
+	if err := config.ValidateOrchestrationSections(); err != nil {
+		return status.Errorf(codes.InvalidArgument, "%v", err)
 	}
 	return nil
 }
