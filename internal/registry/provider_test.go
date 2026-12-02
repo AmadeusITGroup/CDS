@@ -121,6 +121,34 @@ func TestInstallHostTrustMovesToTheNewPort(t *testing.T) {
 	assert.FileExists(t, filepath.Join(other, "ca.crt"))
 }
 
+func TestInstallHostTrustKeepsUserFilesInCertsD(t *testing.T) {
+	p, _ := testProvider(t)
+	m, _, err := ensureMaterial(p.materialRoot)
+	require.NoError(t, err)
+
+	p.runner = portRunner("41234")
+	require.NoError(t, p.installHostTrust(m))
+	// user files next to our CA, in the old port's dir and in the current one
+	oldDir := filepath.Join(p.certsDBase, "127.0.0.1:41234")
+	curDir := filepath.Join(p.certsDBase, "localhost:41234")
+	for _, dir := range []string{oldDir, curDir} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "client.cert"), []byte("user"), 0644))
+	}
+
+	// repeat start on the same port keeps the user file and our CA
+	require.NoError(t, p.installHostTrust(m))
+	assert.FileExists(t, filepath.Join(curDir, "client.cert"))
+	assert.FileExists(t, filepath.Join(curDir, "ca.crt"))
+
+	// a new port removes only our CA from the old dir
+	p.runner = portRunner("41999")
+	require.NoError(t, p.installHostTrust(m))
+	for _, dir := range []string{oldDir, curDir} {
+		assert.FileExists(t, filepath.Join(dir, "client.cert"))
+		assert.NoFileExists(t, filepath.Join(dir, "ca.crt"))
+	}
+}
+
 func TestInstallHostTrustFailsWithoutAPublishedPort(t *testing.T) {
 	p, _ := testProvider(t)
 	m, _, err := ensureMaterial(p.materialRoot)

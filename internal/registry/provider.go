@@ -201,9 +201,11 @@ func (p *podmanProvider) installHostTrust(m material) error {
 // host trust is installed for.
 var hostTrustAddrs = []string{"127.0.0.1", "localhost"}
 
-// removeStaleHostTrust removes loopback certs.d entries holding a CDS registry
-// certificate (issued for Hostname), so trust for old ports does not pile up.
-// Entries of other registries are left alone. Best effort.
+// removeStaleHostTrust removes the CDS registry certificate (issued for
+// Hostname) from loopback certs.d entries, so trust for old ports does not
+// pile up. Only our ca.crt is removed; the directory goes only when empty, so
+// user files there (client.cert, client.key, ...) and other registries' CAs
+// stay. Best effort.
 func (p *podmanProvider) removeStaleHostTrust() {
 	entries, err := os.ReadDir(p.certsDBase)
 	if err != nil {
@@ -215,8 +217,10 @@ func (p *podmanProvider) removeStaleHostTrust() {
 			continue
 		}
 		dir := filepath.Join(p.certsDBase, e.Name())
-		if isRegistryCert(filepath.Join(dir, "ca.crt")) {
-			_ = os.RemoveAll(dir)
+		ca := filepath.Join(dir, "ca.crt")
+		if isRegistryCert(ca) {
+			_ = os.Remove(ca)
+			_ = os.Remove(dir) // fails, and keeps it, when not empty
 		}
 	}
 }
