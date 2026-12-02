@@ -209,12 +209,47 @@ func kubeEntryName(e interface{}) string {
 	return n
 }
 
+// otherKubeconfigSetsCurrentContext reports whether a KUBECONFIG entry other
+// than path sets a current-context. kubectl uses the first one set across the
+// whole list, so CDS setting its own in path would replace the user's.
+func otherKubeconfigSetsCurrentContext(path string) bool {
+	for _, kc := range filepath.SplitList(os.Getenv("KUBECONFIG")) {
+		if kc == cg.EmptyStr || kc == path {
+			continue
+		}
+		raw, err := os.ReadFile(kc)
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			Current string `yaml:"current-context"`
+		}
+		if yaml.Unmarshal(raw, &doc) == nil && doc.Current != cg.EmptyStr {
+			return true
+		}
+	}
+	return false
+}
+
 // writeKubeconfig merges kubeconfig into the file at path (creating it and its
 // parent dirs when missing), so the user's other clusters, users and contexts
-// are preserved.
+// are preserved. The CDS current-context is dropped when another KUBECONFIG
+// file already sets one, so the effective context stays the user's.
 func writeKubeconfig(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return cerr.AppendErrorFmt("failed to create %s", err, filepath.Dir(path))
+	}
+	if otherKubeconfigSetsCurrentContext(path) {
+		var doc map[string]interface{}
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return cerr.AppendError("failed to parse kubeconfig", err)
+		}
+		delete(doc, "current-context")
+		out, err := yaml.Marshal(doc)
+		if err != nil {
+			return cerr.AppendError("failed to serialize kubeconfig", err)
+		}
+		data = out
 	}
 	if existing, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(existing))) > 0 {
 		merged, mErr := mergeKubeconfig(existing, data)

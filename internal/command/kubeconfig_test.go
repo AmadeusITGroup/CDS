@@ -262,3 +262,52 @@ func TestKindKubeconfigWriterWritesOnlyWhenRun(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"prod", "cds-h"}, names)
 }
+
+// TestWriteKubeconfigKeepsEffectiveContextAcrossList checks that with
+// KUBECONFIG=first:second, where only second sets a current-context, writing
+// the CDS entries into first does not set CDS as current: kubectl takes the
+// first current-context set across the list, so that would replace the user's.
+func TestWriteKubeconfigKeepsEffectiveContextAcrossList(t *testing.T) {
+	kind := []byte("apiVersion: v1\nkind: Config\ncurrent-context: cds-h\nclusters:\n- name: cds-h\n  cluster: {server: 'https://localhost:1337'}\nusers:\n- name: cds-h\n  user: {}\ncontexts:\n- name: cds-h\n  context: {cluster: cds-h, user: cds-h}\n")
+	second := "apiVersion: v1\nkind: Config\ncurrent-context: production\ncontexts:\n- name: production\n  context: {cluster: p, user: p}\n"
+	for name, firstContent := range map[string]string{
+		"first without current-context": "apiVersion: v1\nkind: Config\ncontexts:\n- name: dev\n  context: {cluster: d, user: d}\n",
+		"first missing":                 "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			first, secondPath := filepath.Join(dir, "first"), filepath.Join(dir, "second")
+			if firstContent != "" {
+				require.NoError(t, os.WriteFile(first, []byte(firstContent), 0600))
+			}
+			require.NoError(t, os.WriteFile(secondPath, []byte(second), 0600))
+			t.Setenv("KUBECONFIG", first+string(os.PathListSeparator)+secondPath)
+
+			require.NoError(t, writeKubeconfig(localKubeconfigPath(), kind))
+			var doc struct {
+				Current  string `yaml:"current-context"`
+				Contexts []struct{ Name string }
+			}
+			got, err := os.ReadFile(first)
+			require.NoError(t, err)
+			require.NoError(t, yaml.Unmarshal(got, &doc))
+			assert.Empty(t, doc.Current, "no current-context in first: second's production stays effective")
+			var names []string
+			for _, c := range doc.Contexts {
+				names = append(names, c.Name)
+			}
+			assert.Contains(t, names, "cds-h", "CDS context still added")
+			after, err := os.ReadFile(secondPath)
+			require.NoError(t, err)
+			assert.Equal(t, second, string(after), "second untouched")
+		})
+	}
+
+	// A single file with no current-context still gets the CDS one.
+	path := filepath.Join(t.TempDir(), "config")
+	t.Setenv("KUBECONFIG", path)
+	require.NoError(t, writeKubeconfig(path, kind))
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), "current-context: cds-h")
+}
