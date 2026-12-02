@@ -155,6 +155,8 @@ Environment=REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd
 # Treat those as success so a clean 'registry stop' leaves the unit inactive, not failed.
 # shortcut: a real crash with exit 2 is also hidden; Restart= is not set, so upgrade if auto-restart is added.
 SuccessExitStatus=2 137 143
+# Each start (boot, systemctl restart) may publish a new host port: move host trust to it (CDS-107).
+ExecStartPost=-/bin/sh -c '%s'
 
 [Install]
 WantedBy=default.target
@@ -167,7 +169,27 @@ WantedBy=default.target
 		m.certsDir(),
 		m.authDir(),
 		m.dataDir(),
+		p.hostTrustScript(m),
 	))
+}
+
+// hostTrustScript is the shell form of installHostTrust, run by the unit's
+// ExecStartPost so a start systemd makes on its own also moves trust. It is
+// escaped for a systemd Exec line ($$ is a literal $).
+// shortcut: stale trust is found by matching the current cert file, not by
+// parsing it (the Go path does that), so trust left for a reissued cert stays
+// until the next CDS start.
+func (p *podmanProvider) hostTrustScript(m material) string {
+	base, cert := p.certsDBase, m.certFile()
+	var stale []string
+	for _, addr := range hostTrustAddrs {
+		stale = append(stale, fmt.Sprintf(`"%s/%s":*`, base, addr))
+	}
+	script := fmt.Sprintf(`p=$(podman port %[1]s %[2]d/tcp | head -n 1); p=${p##*:}; [ -n "$p" ] || exit 1; `+
+		`for d in %[3]s; do cmp -s "$d/ca.crt" "%[4]s" && rm -f "$d/ca.crt" && rmdir "$d" 2>/dev/null; done; `+
+		`for a in %[5]s; do mkdir -p "%[6]s/$a:$p" && cp "%[4]s" "%[6]s/$a:$p/ca.crt" || exit 1; done`,
+		Name, p.port, strings.Join(stale, " "), cert, strings.Join(hostTrustAddrs, " "), base)
+	return strings.ReplaceAll(script, "$", "$$")
 }
 
 // installHostTrust copies the registry certificate into the podman per-registry

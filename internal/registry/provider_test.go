@@ -3,6 +3,7 @@ package registry
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -147,6 +148,54 @@ func TestInstallHostTrustKeepsUserFilesInCertsD(t *testing.T) {
 		assert.FileExists(t, filepath.Join(dir, "client.cert"))
 		assert.NoFileExists(t, filepath.Join(dir, "ca.crt"))
 	}
+}
+
+// TestUnitStartMovesHostTrust runs the unit's ExecStartPost script in a real
+// /bin/sh (podman port faked on PATH): a start systemd makes on its own (boot,
+// restart) must move host trust to the new port, as CDS Build/Start do (CDS-107).
+func TestUnitStartMovesHostTrust(t *testing.T) {
+	p, _ := testProvider(t)
+	m, _, err := ensureMaterial(p.materialRoot)
+	require.NoError(t, err)
+	cert, err := os.ReadFile(m.certFile())
+	require.NoError(t, err)
+
+	// trust from an earlier port: ours alone, ours next to a user file, another registry's
+	stale := filepath.Join(p.certsDBase, "127.0.0.1:39999")
+	withUser := filepath.Join(p.certsDBase, "localhost:39999")
+	other := filepath.Join(p.certsDBase, "127.0.0.1:6000")
+	for dir, ca := range map[string][]byte{stale: cert, withUser: cert, other: []byte("not ours")} {
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "ca.crt"), ca, 0644))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(withUser, "client.cert"), []byte("user"), 0644))
+
+	var post string
+	for _, line := range strings.Split(string(p.quadletUnit(m)), "\n") {
+		if v, ok := strings.CutPrefix(line, "ExecStartPost=-/bin/sh -c '"); ok {
+			post = strings.TrimSuffix(v, "'")
+		}
+	}
+	require.NotEmpty(t, post, "unit refreshes host trust after each start")
+	script := strings.ReplaceAll(post, "$$", "$") // systemd's escape for a literal $
+
+	bin := t.TempDir()
+	fake := "#!/bin/sh\n[ \"$*\" = \"port " + Name + " 5000/tcp\" ] && echo 127.0.0.1:41234\n"
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "podman"), []byte(fake), 0755))
+	cmd := exec.Command("/bin/sh", "-c", script)
+	cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	for _, addr := range hostTrustAddrs {
+		got, err := os.ReadFile(filepath.Join(p.certsDBase, addr+":41234", "ca.crt"))
+		require.NoError(t, err, addr)
+		assert.Equal(t, cert, got, addr)
+	}
+	assert.NoDirExists(t, stale)
+	assert.FileExists(t, filepath.Join(withUser, "client.cert"))
+	assert.NoFileExists(t, filepath.Join(withUser, "ca.crt"))
+	assert.FileExists(t, filepath.Join(other, "ca.crt"))
 }
 
 func TestInstallHostTrustFailsWithoutAPublishedPort(t *testing.T) {
