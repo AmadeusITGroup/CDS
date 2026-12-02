@@ -573,6 +573,33 @@ esac`)
 	assert.NotContains(t, readLog(t, logPath), "rm -f dev-collision", "a pre-existing container must not be removed on a creation failure")
 }
 
+// TestDeployContainerDecoratesBeforePostCreateCommand covers CDS-112: a
+// postCreateCommand that runs kubectl or uses the registry needs the
+// kubeconfig and CA in place, so decoration runs before it.
+func TestDeployContainerDecoratesBeforePostCreateCommand(t *testing.T) {
+	// log the decoration scripts (fed on stdin) next to the podman arguments
+	logPath := fakePodman(t, `case "$*" in
+  exec*"sh -s") cat >> "$(dirname "$0")/podman.log" ;;
+esac
+exit 0`)
+
+	spec := deploySpecForTest(t, "dev-orc", `{"image":"ubuntu:24.04","postCreateCommand":"kubectl get pods"}`)
+	spec.orchestration = containerconf.KindOrchestrationConfig{Requested: true}
+	spec.kubeconfig = "KUBECONFIG-MARK"
+	spec.registryCA = "CA-MARK"
+	_, err := defaultContainerOps{}.DeployContainer(context.Background(), spec, func(deployProgress) error { return nil })
+
+	require.NoError(t, err)
+	log := readLog(t, logPath)
+	postCreate := strings.Index(log, "kubectl get pods")
+	require.GreaterOrEqual(t, postCreate, 0, "the postCreateCommand ran")
+	for _, mark := range []string{"KUBECONFIG-MARK", "CA-MARK"} {
+		at := strings.Index(log, mark)
+		require.GreaterOrEqual(t, at, 0, "%s was installed", mark)
+		assert.Less(t, at, postCreate, "%s is installed before the postCreateCommand runs", mark)
+	}
+}
+
 // fakePodmanRunsShell is a podman stub that logs its arguments, then runs the
 // in-container command (`exec -u <user> -i <name> <cmd...>`) with the real
 // local shell, so stdin really flows through the same shell layers.

@@ -350,6 +350,21 @@ func (defaultContainerOps) DeployContainer(ctx context.Context, spec deployConta
 		// in-cluster API server and the registry.
 		opts = append(opts, engine.WithNetwork(engine.KindNetworkName))
 	}
+	// decorate the devcontainer with cluster/registry access when orchestration
+	// is requested (kubeconfig + registry trust installed inside the container),
+	// after user setup and before postCreateCommand, which may use it (CDS-112).
+	// Their skip warnings are sent to the client.
+	decoration := map[shexec.ExecuteEvent]bool{}
+	if spec.orchestration.Requested {
+		decorationCommands, err := buildDecorationCommands(spec)
+		if err != nil {
+			return result, cerr.AppendError("failed to build container decoration commands", err)
+		}
+		for _, cmd := range decorationCommands {
+			decoration[cmd] = true
+		}
+		opts = append(opts, engine.WithPostSetupCommands(decorationCommands...))
+	}
 	ce := engine.NewContainerEngine(opts...)
 	ce.SetAction(engine.K_ACTION_RUN)
 	ce.SetRunType(engine.K_RUN_DEV_CONTAINER)
@@ -365,19 +380,6 @@ func (defaultContainerOps) DeployContainer(ctx context.Context, spec deployConta
 		return result, cerr.AppendError("failed to build SSH key install commands", err)
 	}
 	cmds = append(cmds, sshKeyCommands...)
-	// the commands from here on are decoration scripts, whose skip warnings
-	// are sent to the client
-	firstDecoration := len(cmds)
-
-	// decorate the devcontainer with cluster/registry access when orchestration
-	// is requested (kubeconfig + registry trust installed inside the container).
-	if spec.orchestration.Requested {
-		decorationCommands, err := buildDecorationCommands(spec)
-		if err != nil {
-			return result, cerr.AppendError("failed to build container decoration commands", err)
-		}
-		cmds = append(cmds, decorationCommands...)
-	}
 
 	// retain only a bounded tail of the combined command output; the full output
 	// is streamed as progress, so the accumulator need not grow with the command
@@ -387,7 +389,7 @@ func (defaultContainerOps) DeployContainer(ctx context.Context, spec deployConta
 	// so a create failure never removes a pre-existing container (only the one
 	// this run actually created, which has a different id)
 	preexistingID := containerIDByName(spec.containerName)
-	for i, cmd := range cmds {
+	for _, cmd := range cmds {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			result.output = boundedOutput(output.String())
 			compensateFailedDeploy(created, spec.containerName)
@@ -432,7 +434,7 @@ func (defaultContainerOps) DeployContainer(ctx context.Context, spec deployConta
 			compensateFailedDeploy(created, spec.containerName)
 			return result, reportErr
 		}
-		if i >= firstDecoration {
+		if decoration[cmd] {
 			if reportErr := reportDecorationWarnings(report, spec.containerName, stdout); reportErr != nil {
 				result.output = boundedOutput(output.String())
 				compensateFailedDeploy(created, spec.containerName)

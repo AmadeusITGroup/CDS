@@ -81,6 +81,7 @@ type ContainersEngine struct {
 	config              *containerconf.Config
 	resourceProvider    resourceProvider
 	resolvedFeatures    []features.ResolvedFeature
+	postSetupCmds       []shexec.ExecuteEvent
 }
 
 type containersEngineUser struct {
@@ -153,6 +154,15 @@ func WithResolvedFeatures(rf []features.ResolvedFeature) ContainerEngineOption {
 func WithNetwork(network string) ContainerEngineOption {
 	return func(ce *ContainersEngine) {
 		ce.runNetwork = network
+	}
+}
+
+// WithPostSetupCommands adds commands the devcontainer run executes right after
+// user setup and before postCreateCommand, so the post-create command can use
+// what they install (the orchestration kubeconfig and registry trust).
+func WithPostSetupCommands(cmds ...shexec.ExecuteEvent) ContainerEngineOption {
+	return func(ce *ContainersEngine) {
+		ce.postSetupCmds = append(ce.postSetupCmds, cmds...)
 	}
 }
 
@@ -1162,6 +1172,7 @@ func (ce *ContainersEngine) run() error {
 	if err := ce.ensureConfiguredUsers(); err != nil {
 		return cerr.AppendError("Failed to run user setup step of container run", err)
 	}
+	ce.cmds = append(ce.cmds, ce.postSetupCmds...)
 	if err := ce.postContainerRun(); err != nil {
 		return cerr.AppendError("Failed to run post container step of container run", err)
 	}
