@@ -35,6 +35,7 @@ type mockContainerOps struct {
 	lastDeleted string
 	lastRenamed []string
 	lastExecCmd string
+	execScripts []string
 	lastDeploy  deployContainerSpec
 	progress    []deployProgress
 }
@@ -82,6 +83,7 @@ func (m *mockContainerOps) ExecuteInContainer(_ context.Context, containerName, 
 
 func (m *mockContainerOps) ExecuteScriptInContainer(_ context.Context, containerName, script, user string) (string, int, error) {
 	m.lastExecCmd = script
+	m.execScripts = append(m.execScripts, script)
 	return m.execOutput, m.execCode, m.execErr
 }
 

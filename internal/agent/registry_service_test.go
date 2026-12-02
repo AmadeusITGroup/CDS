@@ -32,10 +32,15 @@ type mockRegistryOps struct {
 	user          string
 	pass          string
 	credErr       error
+	// rotatedCA, when set, replaces ca on BuildRegistry (a reissued cert)
+	rotatedCA string
 }
 
 func (m *mockRegistryOps) BuildRegistry(_ context.Context, report registryProgressReporter) error {
 	m.built = true
+	if m.rotatedCA != "" {
+		m.ca = m.rotatedCA
+	}
 	for _, p := range m.buildProgress {
 		if err := report(p); err != nil {
 			return err

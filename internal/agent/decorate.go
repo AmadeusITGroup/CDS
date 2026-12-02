@@ -380,11 +380,16 @@ func (s *containerServiceServer) ensureAndResolveDecoration(
 	oc.Mirrors, conflicts = mergeMirrors(mirrorSets...)
 	warnMirrorConflicts(report, conflicts)
 	created := s.core.clusterAbsent()
+	caBefore := s.core.registryCAIfRequested(oc)
 	if err := ensureOrchestration(ctx, s.core.clusterOps(), s.core.registryOps(), oc, report); err != nil {
 		return spec, err
 	}
 	if created {
 		s.core.restoreOtherDeployments(ctx, oc, others, report)
+	} else if caBefore != s.core.registryCAIfRequested(oc) {
+		// the registry build reissued its certificate: the nodes got the new CA
+		// above, the running containers still hold the old one (CDS-110)
+		s.core.redecorateContainers(ctx, report)
 	}
 	if known {
 		s.core.pruneMirrors(ctx, spec.containerName, spec.orchestration.Mirrors, report)
@@ -605,6 +610,17 @@ func (s *grpcServer) restoreMirrors(ctx context.Context, name string, report dep
 		clog.Warn(msg)
 		_ = inform(deployProgress{phase: kProgressPhaseWarning, message: msg})
 	}
+}
+
+// registryCAIfRequested returns the registry CA when oc requests the registry
+// (the only case a deploy builds it, and so may reissue its certificate);
+// otherwise, or when it cannot be read, it is empty.
+func (s *grpcServer) registryCAIfRequested(oc containerconf.KindOrchestrationConfig) string {
+	if !oc.Registry.Requested {
+		return ""
+	}
+	ca, _ := s.registryOps().RegistryCA()
+	return ca
 }
 
 // clusterAbsent reports whether the cluster does not exist yet, so a build

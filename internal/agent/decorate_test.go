@@ -753,3 +753,46 @@ func TestFailedDeployRestoresRecordedMirrors(t *testing.T) {
 		})
 	}
 }
+
+// TestEnsureAndResolveDecorationRedecoratesOnRotatedCA: a deploy onto an
+// existing cluster whose registry build reissued the certificate re-decorates
+// the other running containers with the new CA; with the same CA it does not
+// (CDS-110).
+func TestEnsureAndResolveDecorationRedecoratesOnRotatedCA(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rotatedCA   string
+		redecorated bool
+	}{
+		"CA rotated":   {rotatedCA: "NEWCA", redecorated: true},
+		"CA unchanged": {rotatedCA: "", redecorated: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster := &mockClusterOps{cluster: orchestration.Cluster{Status: bo.KContainerStatusRunning}, kubeconfig: "KC"}
+			containers := &mockContainerOps{containers: bo.Containers{{Name: "dev-0", Status: bo.KContainerStatusRunning}}}
+			srv, err := newgrpcServer(NewConfig(
+				withStagingDir(t.TempDir()),
+				withStateDir(t.TempDir()),
+				withContainerOps(containers),
+				withClusterOps(cluster),
+				withRegistryOps(&mockRegistryOps{ca: "OLDCA", rotatedCA: tc.rotatedCA, user: "u", pass: "p"}),
+			))
+			require.NoError(t, err)
+			require.NoError(t, srv.deployments().save(&cdspb.DeployContainerRequest{
+				ContainerName: "dev-0", ProjectName: "a", DevcontainerConfig: []byte(kOrchestratedConfig),
+			}))
+
+			oc := containerconf.KindOrchestrationConfig{Requested: true, Registry: containerconf.RegistryConfig{Requested: true}}
+			spec, err := (&containerServiceServer{core: srv}).ensureAndResolveDecoration(context.Background(),
+				deployContainerSpec{containerName: "dev-1", orchestration: oc},
+				func(deployProgress) error { return nil })
+			require.NoError(t, err)
+
+			if tc.redecorated {
+				assert.Equal(t, "NEWCA", spec.registryCA)
+				assert.Contains(t, strings.Join(containers.execScripts, "\n"), "NEWCA", "dev-0 gets the new CA")
+			} else {
+				assert.Empty(t, containers.execScripts, "dev-0 left alone")
+			}
+		})
+	}
+}
