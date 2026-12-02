@@ -85,9 +85,12 @@ func (s *containerServiceServer) DeleteContainer(ctx context.Context, req *cdspb
 	if err := s.core.containerOps().DeleteContainer(req.GetContainerName()); err != nil {
 		return nil, status.Errorf(codes.Internal, "delete container %s: %v", req.GetContainerName(), err)
 	}
+	gone, _ := s.core.deployments().load(req.GetContainerName())
 	if err := s.core.deployments().remove(req.GetContainerName()); err != nil {
 		return nil, status.Errorf(codes.Internal, "delete deployment of %s: %v", req.GetContainerName(), err)
 	}
+	// its mirrors must not stay on the nodes (CDS-113)
+	s.core.pruneMirrorsOfGone(ctx, req.GetContainerName(), gone.GetDevcontainerConfig())
 	if req.GetProjectName() != cg.EmptyStr {
 		if err := s.deleteProjectStaging(req.GetProjectName()); err != nil {
 			return nil, status.Errorf(codes.Internal, "delete staged artifacts of project %s: %v", req.GetProjectName(), err)
@@ -211,6 +214,7 @@ func (s *containerServiceServer) RebuildContainer(ctx context.Context, req *cdsp
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "load deployment of %s: %v", req.GetContainerName(), err)
 	}
+	recordedConfig := deployReq.GetDevcontainerConfig()
 	deployReq.OverrideImageTag = req.GetOverrideImageTag()
 	if len(req.GetDevcontainerConfig()) > 0 {
 		deployReq.DevcontainerConfig = req.GetDevcontainerConfig()
@@ -260,6 +264,10 @@ func (s *containerServiceServer) RebuildContainer(ctx context.Context, req *cdsp
 	}
 	if errRecord := s.core.deployments().save(deployReq); errRecord != nil {
 		clog.Warn(fmt.Sprintf("Failed to record deployment of %s", req.GetContainerName()), errRecord)
+	}
+	if !spec.orchestration.Requested {
+		// rebuilt without orchestration: its old mirrors must go (CDS-113)
+		s.core.pruneMirrorsOfGone(ctx, req.GetContainerName(), recordedConfig)
 	}
 	return response, nil
 }

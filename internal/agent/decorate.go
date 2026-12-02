@@ -589,6 +589,22 @@ func (s *grpcServer) pruneMirrors(ctx context.Context, name string, own []contai
 	}
 }
 
+// pruneMirrorsOfGone removes the mirrors only name's gone deployment (deleted,
+// or rebuilt without orchestration) requested, keeping every other recorded or
+// in-flight deployment's (CDS-113). goneConfig is that deployment's recorded
+// devcontainer config; nothing runs when it had no mirrors or the cluster is
+// not running. Best effort: a failure is logged.
+func (s *grpcServer) pruneMirrorsOfGone(ctx context.Context, name string, goneConfig []byte) {
+	config, err := containerconf.ParseBytes(bytes.NewReader(goneConfig))
+	if err != nil || len(config.OrchestrationConfig().Mirrors) == 0 {
+		return
+	}
+	if c, err := s.clusterOps().GetCluster(); err != nil || c.Status != bo.KContainerStatusRunning {
+		return
+	}
+	s.pruneMirrors(ctx, name, nil, func(deployProgress) error { return nil })
+}
+
 // restoreMirrors puts the nodes back on the mirrors of the recorded
 // deployments (name's own record included) and the other in-flight ones, once
 // name's deploy failed: its mirrors were applied first and won conflicts, so
@@ -716,7 +732,14 @@ func mergeMirrors(sets ...[]containerconf.Mirror) (merged []containerconf.Mirror
 // reported, the other steps still run, and the build itself stays a success.
 func (s *grpcServer) reapplyOrchestration(ctx context.Context, clusterRebuilt bool, report deployProgressReporter) {
 	deployed, ok := s.orchestratedDeployments()
-	if !ok || len(deployed) == 0 {
+	if !ok {
+		return
+	}
+	if len(deployed) == 0 {
+		if clusterRebuilt {
+			// no deployment left wants a mirror (CDS-113)
+			s.pruneMirrors(ctx, cg.EmptyStr, nil, report)
+		}
 		return
 	}
 	if !clusterRebuilt {
@@ -738,6 +761,8 @@ func (s *grpcServer) reapplyOrchestration(ctx context.Context, clusterRebuilt bo
 	if clusterRebuilt {
 		warnMirrorConflicts(report, conflicts)
 		warn(applyMirrors(ctx, s.clusterOps(), mirrors, report))
+		// drop the mirrors of deployments gone since (CDS-113)
+		s.pruneMirrors(ctx, cg.EmptyStr, nil, report)
 		if ingress {
 			warn(deployIngress(ctx, s.clusterOps(), report))
 		}

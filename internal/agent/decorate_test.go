@@ -838,3 +838,70 @@ func TestStartContainerLeavesUnorchestratedAlone(t *testing.T) {
 	assert.Equal(t, "dev-0", containers.lastStarted)
 	assert.Empty(t, containers.execScripts)
 }
+
+// TestMirrorsPrunedWhenLastRequesterGoes: deleting a project, rebuilding it
+// without orchestration, or a cluster build with no recorded deployment left
+// removes the mirrors no deployment requests any more, and keeps those another
+// project still requests (CDS-113).
+func TestMirrorsPrunedWhenLastRequesterGoes(t *testing.T) {
+	const withDocker = `{"image":"ubuntu:24.04","orchestration":{"engine":"kind","mirrors":[{"registry":"docker.io","endpoint":"https://a"}]}}`
+	const withGhcr = `{"image":"ubuntu:24.04","orchestration":{"engine":"kind","mirrors":[{"registry":"ghcr.io","endpoint":"https://g"}]}}`
+	for name, tc := range map[string]struct {
+		records []string // dev-0, dev-1 configs
+		act     func(t *testing.T, srv *grpcServer)
+		want    map[string]string
+	}{
+		"delete": {
+			records: []string{withDocker, withGhcr},
+			act: func(t *testing.T, srv *grpcServer) {
+				_, err := newContainerServiceServer(srv).DeleteContainer(context.Background(), &cdspb.DeleteContainerRequest{ContainerName: "dev-1"})
+				require.NoError(t, err)
+			},
+			want: map[string]string{"docker.io": "https://a"},
+		},
+		"rebuild without orchestration": {
+			records: []string{withDocker, withGhcr},
+			act: func(t *testing.T, srv *grpcServer) {
+				resp, err := newContainerServiceServer(srv).RebuildContainer(context.Background(), &cdspb.RebuildContainerRequest{
+					ContainerName: "dev-1", DevcontainerConfig: []byte(`{"image":"ubuntu:24.04"}`),
+				})
+				require.NoError(t, err)
+				require.Empty(t, resp.GetError())
+			},
+			want: map[string]string{"docker.io": "https://a"},
+		},
+		"cluster build with no deployment": {
+			act: func(t *testing.T, srv *grpcServer) {
+				require.NoError(t, newClusterServiceServer(srv).BuildCluster(&cdspb.BuildClusterRequest{}, &mockBuildStream{}))
+			},
+			want: map[string]string{},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var arrived sync.WaitGroup
+			arrived.Add(1)
+			cluster := &nodeMirrorsCluster{
+				mockClusterOps: &mockClusterOps{cluster: orchestration.Cluster{Status: bo.KContainerStatusRunning}, kubeconfig: "KC"},
+				arrived:        &arrived,
+				nodes:          map[string]string{"docker.io": "https://a", "ghcr.io": "https://g"},
+			}
+			srv, err := newgrpcServer(NewConfig(
+				withStagingDir(t.TempDir()),
+				withStateDir(t.TempDir()),
+				withContainerOps(&mockContainerOps{}),
+				withClusterOps(cluster),
+				withRegistryOps(&mockRegistryOps{}),
+			))
+			require.NoError(t, err)
+			for i, config := range tc.records {
+				require.NoError(t, srv.deployments().save(&cdspb.DeployContainerRequest{
+					ContainerName: fmt.Sprintf("dev-%d", i), ProjectName: "p", DevcontainerConfig: []byte(config),
+				}))
+			}
+
+			tc.act(t, srv)
+
+			assert.Equal(t, tc.want, cluster.nodes)
+		})
+	}
+}
