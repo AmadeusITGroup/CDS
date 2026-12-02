@@ -5,6 +5,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
 
 	"github.com/amadeusitgroup/cds/internal/api/v1/cdspb"
 	"github.com/amadeusitgroup/cds/internal/cerr"
@@ -99,9 +101,10 @@ func (d deploymentStore) remove(containerName string) error {
 	return nil
 }
 
-// list returns all recorded deployments. It is used to re-decorate running
-// containers after a cluster or registry rebuild. A missing deployments
-// directory yields an empty list, not an error.
+// list returns all recorded deployments, oldest record first (name order on a
+// tie), so a mirror merge on rebuild keeps "first recorded wins" (CDS-117). It
+// is used to re-decorate running containers after a cluster or registry
+// rebuild. A missing deployments directory yields an empty list, not an error.
 func (d deploymentStore) list() ([]*cdspb.DeployContainerRequest, error) {
 	entries, err := os.ReadDir(d.dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -110,6 +113,18 @@ func (d deploymentStore) list() ([]*cdspb.DeployContainerRequest, error) {
 	if err != nil {
 		return nil, cerr.AppendErrorFmt("failed to list deployments in %s", err, d.dir)
 	}
+	// shortcut: the record time is the file mtime, refreshed by each save
+	// (rebuild, rename); store a first-deploy time in the record if that matters.
+	recorded := map[string]time.Time{}
+	for _, entry := range entries {
+		if info, err := entry.Info(); err == nil {
+			recorded[entry.Name()] = info.ModTime()
+		}
+	}
+	// ReadDir sorts by name, so a stable sort keeps name order on a tie
+	slices.SortStableFunc(entries, func(a, b fs.DirEntry) int {
+		return recorded[a.Name()].Compare(recorded[b.Name()])
+	})
 	var reqs []*cdspb.DeployContainerRequest
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
