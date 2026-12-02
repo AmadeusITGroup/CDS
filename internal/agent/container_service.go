@@ -166,6 +166,8 @@ func (s *containerServiceServer) DeployContainer(req *cdspb.DeployContainerReque
 	// registry (concurrently) and resolve the material decorated into the
 	// container, before deploying it.
 	if spec.orchestration.Requested {
+		// until recorded, other deploys must keep this one's mirrors (CDS-108)
+		defer s.core.trackDeployment(req.GetContainerName(), spec.orchestration)()
 		decorated, decErr := s.ensureAndResolveDecoration(stream.Context(), spec, func(progress deployProgress) error {
 			return sendDeployProgress(stream, progress.phase, progress.message)
 		})
@@ -218,6 +220,8 @@ func (s *containerServiceServer) RebuildContainer(ctx context.Context, req *cdsp
 	// rebuilding, same as DeployContainer, so a rebuilt container is wired into
 	// orchestration too.
 	if spec.orchestration.Requested {
+		// until recorded, other deploys must keep this one's mirrors (CDS-108)
+		defer s.core.trackDeployment(req.GetContainerName(), spec.orchestration)()
 		decorated, decErr := s.ensureAndResolveDecoration(ctx, spec, func(progress deployProgress) error {
 			clog.Debug(fmt.Sprintf("Rebuilding %s [%s]: %s", req.GetContainerName(), progress.phase, progress.message))
 			return nil

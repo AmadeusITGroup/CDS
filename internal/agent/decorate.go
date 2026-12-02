@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -366,8 +368,8 @@ func (s *containerServiceServer) ensureAndResolveDecoration(
 	spec deployContainerSpec,
 	report deployProgressReporter,
 ) (deployContainerSpec, error) {
-	// apply the mirrors of every recorded deployment, not only this one, so the
-	// prune below keeps theirs
+	// apply the mirrors of every recorded or in-flight deployment, not only
+	// this one, so the prune below keeps theirs
 	oc := spec.orchestration
 	others, known := s.core.otherDeployments(spec.containerName)
 	mirrorSets := [][]containerconf.Mirror{oc.Mirrors}
@@ -385,12 +387,7 @@ func (s *containerServiceServer) ensureAndResolveDecoration(
 		s.core.restoreOtherDeployments(ctx, oc, others, report)
 	}
 	if known {
-		// a stale mirror is not worth failing the deploy for
-		if err := s.core.clusterOps().PruneMirrors(ctx, toOrchestrationMirrors(oc.Mirrors)); err != nil {
-			msg := fmt.Sprintf("failed to remove unused registry mirrors: %v", err)
-			clog.Warn(msg)
-			_ = report(deployProgress{phase: kProgressPhaseWarning, message: msg})
-		}
+		s.core.pruneMirrors(ctx, spec.containerName, spec.orchestration.Mirrors, report)
 	}
 
 	kubeconfig, err := s.core.clusterOps().GetKubeconfig()
@@ -499,16 +496,78 @@ func (s *grpcServer) orchestratedDeployments() (out []orchestratedDeployment, ok
 	return out, true
 }
 
-// otherDeployments returns every recorded orchestrated deployment but name; ok
-// is false when the record cannot be read.
+// otherDeployments returns every orchestrated deployment but name, recorded or
+// still in flight (an in-flight one wins over its recorded config); ok is false
+// when the record cannot be read.
 func (s *grpcServer) otherDeployments(name string) (others []orchestratedDeployment, ok bool) {
+	s.inflight.mu.Lock()
+	defer s.inflight.mu.Unlock()
+	return s.otherDeploymentsLocked(name)
+}
+
+// otherDeploymentsLocked is otherDeployments for a caller holding s.inflight.mu.
+func (s *grpcServer) otherDeploymentsLocked(name string) (others []orchestratedDeployment, ok bool) {
 	deployed, ok := s.orchestratedDeployments()
 	for _, d := range deployed {
-		if d.name != name {
+		if _, busy := s.inflight.byName[d.name]; d.name != name && !busy {
 			others = append(others, d)
 		}
 	}
+	for _, n := range slices.Sorted(maps.Keys(s.inflight.byName)) {
+		if n != name {
+			others = append(others, orchestratedDeployment{name: n, oc: s.inflight.byName[n]})
+		}
+	}
 	return others, ok
+}
+
+// inflightDeployments are the orchestrated deploys between their read of the
+// other deployments and their record: two first deploys would otherwise not
+// see each other and prune each other's mirrors (CDS-108).
+type inflightDeployments struct {
+	mu     sync.Mutex
+	byName map[string]containerconf.KindOrchestrationConfig
+}
+
+// trackDeployment marks name as being deployed with oc until the returned
+// func runs; run it once the deployment is recorded, or has failed.
+func (s *grpcServer) trackDeployment(name string, oc containerconf.KindOrchestrationConfig) (done func()) {
+	l := &s.inflight
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.byName == nil {
+		l.byName = map[string]containerconf.KindOrchestrationConfig{}
+	}
+	l.byName[name] = oc
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		delete(l.byName, name)
+	}
+}
+
+// pruneMirrors removes the CDS mirrors no deployment wants any more: name's own
+// plus those of every other recorded or in-flight deployment, read again now.
+// It holds s.inflight.mu, so no deploy can start tracking and apply a mirror
+// between that read and the prune. A stale mirror is not worth failing the
+// deploy for: a failure is a warning.
+func (s *grpcServer) pruneMirrors(ctx context.Context, name string, own []containerconf.Mirror, report deployProgressReporter) {
+	s.inflight.mu.Lock()
+	defer s.inflight.mu.Unlock()
+	others, ok := s.otherDeploymentsLocked(name)
+	if !ok {
+		return
+	}
+	mirrorSets := [][]containerconf.Mirror{own}
+	for _, d := range others {
+		mirrorSets = append(mirrorSets, d.oc.Mirrors)
+	}
+	keep, _ := mergeMirrors(mirrorSets...)
+	if err := s.clusterOps().PruneMirrors(ctx, toOrchestrationMirrors(keep)); err != nil {
+		msg := fmt.Sprintf("failed to remove unused registry mirrors: %v", err)
+		clog.Warn(msg)
+		_ = report(deployProgress{phase: kProgressPhaseWarning, message: msg})
+	}
 }
 
 // clusterAbsent reports whether the cluster does not exist yet, so a build

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -607,4 +608,97 @@ func TestWarnReapplyReportsWarning(t *testing.T) {
 		{phase: kProgressPhaseWarning, message: "failed to re-apply orchestration setting: ingress not ready"},
 		{phase: kProgressPhaseWarning, message: "registry mirror conflict for docker.io: using a, ignoring b set by another deployment"},
 	}, got)
+}
+
+// nodeMirrorsCluster keeps the mirrors on the kind nodes like the real
+// provider: ApplyMirrors writes them, PruneMirrors removes every registry not
+// kept. BuildCluster waits until every deploy has reached it, so all of them
+// read the recorded deployments before any applies or prunes.
+type nodeMirrorsCluster struct {
+	*mockClusterOps
+	arrived *sync.WaitGroup
+	mu      sync.Mutex
+	nodes   map[string]string
+}
+
+func (c *nodeMirrorsCluster) BuildCluster(context.Context, string, string, clusterProgressReporter) error {
+	c.arrived.Done()
+	c.arrived.Wait()
+	return nil
+}
+
+func (c *nodeMirrorsCluster) ApplyMirrors(_ context.Context, mirrors []orchestration.Mirror) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, m := range mirrors {
+		c.nodes[m.Registry] = m.Endpoint
+	}
+	return nil
+}
+
+func (c *nodeMirrorsCluster) PruneMirrors(_ context.Context, keep []orchestration.Mirror) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kept := map[string]bool{}
+	for _, m := range keep {
+		kept[m.Registry] = true
+	}
+	for r := range c.nodes {
+		if !kept[r] {
+			delete(c.nodes, r)
+		}
+	}
+	return nil
+}
+
+// concurrentContainerOps is a mockContainerOps safe for parallel deploys.
+type concurrentContainerOps struct{ *mockContainerOps }
+
+func (concurrentContainerOps) DeployContainer(_ context.Context, spec deployContainerSpec, _ deployProgressReporter) (deployContainerResult, error) {
+	return deployContainerResult{containerName: spec.containerName}, nil
+}
+
+// TestConcurrentFirstDeploysKeepEachOthersMirrors: two first deploys that both
+// read the (empty) recorded deployments before either is saved must not prune
+// each other's mirrors (CDS-108).
+func TestConcurrentFirstDeploysKeepEachOthersMirrors(t *testing.T) {
+	var arrived sync.WaitGroup
+	arrived.Add(2)
+	cluster := &nodeMirrorsCluster{
+		mockClusterOps: &mockClusterOps{cluster: orchestration.Cluster{Status: bo.KContainerStatusRunning}, kubeconfig: "KC"},
+		arrived:        &arrived,
+		nodes:          map[string]string{},
+	}
+	srv, err := newgrpcServer(NewConfig(
+		withStagingDir(t.TempDir()),
+		withStateDir(t.TempDir()),
+		withContainerOps(concurrentContainerOps{&mockContainerOps{}}),
+		withClusterOps(cluster),
+		withRegistryOps(&mockRegistryOps{}),
+	))
+	require.NoError(t, err)
+	svc := newContainerServiceServer(srv)
+
+	deploy := func(name, registry string) error {
+		return svc.DeployContainer(&cdspb.DeployContainerRequest{
+			ContainerName: name,
+			ProjectName:   "p",
+			DevcontainerConfig: []byte(fmt.Sprintf(`{"image":"ubuntu:24.04","orchestration":{"engine":"kind","mirrors":[
+				{"registry":%q,"endpoint":"https://m"}]}}`, registry)),
+		}, &mockDeployStream{})
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, r := range []string{"docker.io", "ghcr.io"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = deploy(fmt.Sprintf("dev-%d", i), r)
+		}()
+	}
+	wg.Wait()
+	require.NoError(t, errs[0])
+	require.NoError(t, errs[1])
+
+	assert.Equal(t, map[string]string{"docker.io": "https://m", "ghcr.io": "https://m"}, cluster.nodes)
 }

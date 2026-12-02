@@ -116,6 +116,8 @@ func (s *agentInfoServiceServer) GetVersion(context.Context, *cdspb.GetVersionRe
 
 type grpcServer struct {
 	b bom
+	// inflight holds the orchestrated deploys not recorded yet (CDS-108).
+	inflight inflightDeployments
 }
 
 // newgrpcServer completes the agent configuration with defaults for anything
