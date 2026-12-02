@@ -702,3 +702,54 @@ func TestConcurrentFirstDeploysKeepEachOthersMirrors(t *testing.T) {
 
 	assert.Equal(t, map[string]string{"docker.io": "https://m", "ghcr.io": "https://m"}, cluster.nodes)
 }
+
+// TestFailedDeployRestoresRecordedMirrors: a deploy whose mirror wins a
+// conflict, and adds one of its own, then fails to create its container,
+// leaves the nodes with the recorded deployments' mirrors only (CDS-109).
+func TestFailedDeployRestoresRecordedMirrors(t *testing.T) {
+	const failing = `{"image":"ubuntu:24.04","orchestration":{"engine":"kind","mirrors":[
+		{"registry":"docker.io","endpoint":"https://b"},{"registry":"ghcr.io","endpoint":"https://g"}]}}`
+	for name, rebuild := range map[string]bool{"deploy": false, "rebuild": true} {
+		t.Run(name, func(t *testing.T) {
+			var arrived sync.WaitGroup
+			arrived.Add(1)
+			cluster := &nodeMirrorsCluster{
+				mockClusterOps: &mockClusterOps{cluster: orchestration.Cluster{Status: bo.KContainerStatusRunning}, kubeconfig: "KC"},
+				arrived:        &arrived,
+				nodes:          map[string]string{"docker.io": "https://a"},
+			}
+			srv, err := newgrpcServer(NewConfig(
+				withStagingDir(t.TempDir()),
+				withStateDir(t.TempDir()),
+				withContainerOps(&mockContainerOps{deployErr: errors.New("create failed")}),
+				withClusterOps(cluster),
+				withRegistryOps(&mockRegistryOps{}),
+			))
+			require.NoError(t, err)
+			require.NoError(t, srv.deployments().save(&cdspb.DeployContainerRequest{
+				ContainerName: "dev-0", ProjectName: "a",
+				DevcontainerConfig: []byte(`{"image":"ubuntu:24.04","orchestration":{"engine":"kind","mirrors":[{"registry":"docker.io","endpoint":"https://a"}]}}`),
+			}))
+			svc := newContainerServiceServer(srv)
+
+			if rebuild {
+				// dev-1 was recorded without mirrors; its rebuild brings new ones and fails
+				require.NoError(t, srv.deployments().save(&cdspb.DeployContainerRequest{
+					ContainerName: "dev-1", ProjectName: "b",
+					DevcontainerConfig: []byte(`{"image":"ubuntu:24.04","orchestration":{"engine":"kind"}}`),
+				}))
+				resp, err := svc.RebuildContainer(context.Background(), &cdspb.RebuildContainerRequest{
+					ContainerName: "dev-1", DevcontainerConfig: []byte(failing),
+				})
+				require.NoError(t, err)
+				require.NotEmpty(t, resp.GetError())
+			} else {
+				_ = svc.DeployContainer(&cdspb.DeployContainerRequest{
+					ContainerName: "dev-1", ProjectName: "b", DevcontainerConfig: []byte(failing),
+				}, &mockDeployStream{})
+			}
+
+			assert.Equal(t, map[string]string{"docker.io": "https://a"}, cluster.nodes)
+		})
+	}
+}

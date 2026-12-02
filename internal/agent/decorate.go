@@ -570,6 +570,43 @@ func (s *grpcServer) pruneMirrors(ctx context.Context, name string, own []contai
 	}
 }
 
+// restoreMirrors puts the nodes back on the mirrors of the recorded
+// deployments (name's own record included) and the other in-flight ones, once
+// name's deploy failed: its mirrors were applied first and won conflicts, so
+// other projects would keep pulling through them (CDS-109). It runs even when
+// the request was cancelled. Best effort: a failure is a warning.
+func (s *grpcServer) restoreMirrors(ctx context.Context, name string, report deployProgressReporter) {
+	ctx = context.WithoutCancel(ctx)
+	// a client gone away must not stop the restore
+	inform := func(p deployProgress) error { _ = report(p); return nil }
+	s.inflight.mu.Lock()
+	defer s.inflight.mu.Unlock()
+	recorded, ok := s.orchestratedDeployments()
+	if !ok {
+		return
+	}
+	others, _ := s.otherDeploymentsLocked(name)
+	var mirrorSets [][]containerconf.Mirror
+	for _, d := range others {
+		mirrorSets = append(mirrorSets, d.oc.Mirrors)
+	}
+	for _, d := range recorded {
+		if d.name == name {
+			mirrorSets = append(mirrorSets, d.oc.Mirrors)
+		}
+	}
+	keep, _ := mergeMirrors(mirrorSets...)
+	err := applyMirrors(ctx, s.clusterOps(), keep, inform)
+	if err == nil {
+		err = s.clusterOps().PruneMirrors(ctx, toOrchestrationMirrors(keep))
+	}
+	if err != nil {
+		msg := fmt.Sprintf("failed to restore registry mirrors after the failed deploy: %v", err)
+		clog.Warn(msg)
+		_ = inform(deployProgress{phase: kProgressPhaseWarning, message: msg})
+	}
+}
+
 // clusterAbsent reports whether the cluster does not exist yet, so a build
 // creates it. A status that cannot be read counts as absent: restoring the
 // other deployments is best effort and safe to repeat.

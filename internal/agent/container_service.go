@@ -165,26 +165,31 @@ func (s *containerServiceServer) DeployContainer(req *cdspb.DeployContainerReque
 	// When the devcontainer requests orchestration, ensure the cluster and
 	// registry (concurrently) and resolve the material decorated into the
 	// container, before deploying it.
+	report := func(progress deployProgress) error {
+		return sendDeployProgress(stream, progress.phase, progress.message)
+	}
+	restoreMirrors := func() {}
 	if spec.orchestration.Requested {
 		// until recorded, other deploys must keep this one's mirrors (CDS-108)
 		defer s.core.trackDeployment(req.GetContainerName(), spec.orchestration)()
-		decorated, decErr := s.ensureAndResolveDecoration(stream.Context(), spec, func(progress deployProgress) error {
-			return sendDeployProgress(stream, progress.phase, progress.message)
-		})
+		// a failed deploy must not leave its mirrors on the nodes (CDS-109)
+		restoreMirrors = func() { s.core.restoreMirrors(stream.Context(), req.GetContainerName(), report) }
+		decorated, decErr := s.ensureAndResolveDecoration(stream.Context(), spec, report)
 		if decErr != nil {
+			restoreMirrors()
 			return sendDeployResponse(stream, deployContainerResult{containerName: req.GetContainerName()}, decErr)
 		}
 		spec = decorated
 	}
 
-	result, err := s.core.containerOps().DeployContainer(stream.Context(), spec, func(progress deployProgress) error {
-		return sendDeployProgress(stream, progress.phase, progress.message)
-	})
+	result, err := s.core.containerOps().DeployContainer(stream.Context(), spec, report)
 	if err == nil {
 		if errRecord := s.core.deployments().save(req); errRecord != nil {
 			// the container is deployed, it just can't be rebuilt by the agent
 			clog.Warn(fmt.Sprintf("Failed to record deployment of %s, it won't be rebuildable", req.GetContainerName()), errRecord)
 		}
+	} else {
+		restoreMirrors()
 	}
 	return sendDeployResponse(stream, result, err)
 }
@@ -219,14 +224,19 @@ func (s *containerServiceServer) RebuildContainer(ctx context.Context, req *cdsp
 	// Ensure the cluster/registry (and resolve the decoration material) before
 	// rebuilding, same as DeployContainer, so a rebuilt container is wired into
 	// orchestration too.
+	report := func(progress deployProgress) error {
+		clog.Debug(fmt.Sprintf("Rebuilding %s [%s]: %s", req.GetContainerName(), progress.phase, progress.message))
+		return nil
+	}
+	restoreMirrors := func() {}
 	if spec.orchestration.Requested {
 		// until recorded, other deploys must keep this one's mirrors (CDS-108)
 		defer s.core.trackDeployment(req.GetContainerName(), spec.orchestration)()
-		decorated, decErr := s.ensureAndResolveDecoration(ctx, spec, func(progress deployProgress) error {
-			clog.Debug(fmt.Sprintf("Rebuilding %s [%s]: %s", req.GetContainerName(), progress.phase, progress.message))
-			return nil
-		})
+		// a failed rebuild must not leave its mirrors on the nodes (CDS-109)
+		restoreMirrors = func() { s.core.restoreMirrors(ctx, req.GetContainerName(), report) }
+		decorated, decErr := s.ensureAndResolveDecoration(ctx, spec, report)
 		if decErr != nil {
+			restoreMirrors()
 			response.Error = boundedHead(decErr.Error())
 			return response, nil
 		}
@@ -234,16 +244,15 @@ func (s *containerServiceServer) RebuildContainer(ctx context.Context, req *cdsp
 	}
 
 	if err := s.core.containerOps().DeleteContainer(req.GetContainerName()); err != nil {
+		restoreMirrors()
 		response.Error = cerr.AppendErrorFmt("failed to delete container %s", err, req.GetContainerName()).Error()
 		return response, nil
 	}
 
-	result, err := s.core.containerOps().DeployContainer(ctx, spec, func(progress deployProgress) error {
-		clog.Debug(fmt.Sprintf("Rebuilding %s [%s]: %s", req.GetContainerName(), progress.phase, progress.message))
-		return nil
-	})
+	result, err := s.core.containerOps().DeployContainer(ctx, spec, report)
 	response.Output = result.output
 	if err != nil {
+		restoreMirrors()
 		response.Error = boundedHead(err.Error())
 		return response, nil
 	}
