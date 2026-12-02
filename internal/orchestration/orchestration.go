@@ -51,8 +51,9 @@ type ClusterProvider interface {
 	// for the default). Build is idempotent. Cancelling ctx aborts the cluster
 	// creation (kind create can run for minutes).
 	Build(ctx context.Context, configFile string, report ProgressReporter) error
-	// Start starts an existing, stopped cluster.
-	Start() error
+	// Start starts an existing, stopped cluster. Cancelling ctx aborts the
+	// wait for it to run.
+	Start(ctx context.Context) error
 	// Stop stops a running cluster without deleting it.
 	Stop() error
 	// Delete removes the cluster. When force is false and the cluster is in

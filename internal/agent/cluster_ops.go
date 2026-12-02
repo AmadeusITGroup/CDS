@@ -64,7 +64,9 @@ func (defaultClusterOps) BuildCluster(ctx context.Context, engineName, configFil
 }
 
 func (defaultClusterOps) StartCluster(ctx context.Context) error {
-	return withCluster(ctx, "", orchestration.ClusterProvider.Start)
+	return withCluster(ctx, "", func(provider orchestration.ClusterProvider) error {
+		return provider.Start(ctx)
+	})
 }
 
 func (defaultClusterOps) StopCluster(ctx context.Context) error {

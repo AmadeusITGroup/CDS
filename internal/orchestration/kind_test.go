@@ -215,7 +215,7 @@ func TestKindStartFailsWithoutCluster(t *testing.T) {
 	r.replies["kind get clusters"] = "other\n"
 	k := kindProviderWithRunner(r)
 
-	err := k.Start()
+	err := k.Start(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cluster cds-kind does not exist")
 	assert.Contains(t, err.Error(), "orc run")
@@ -354,7 +354,7 @@ func TestKindStartLeavesActiveUnitRunning(t *testing.T) {
 	k := kindProviderWithRunner(r)
 	k.units = systemd.NewUnitManager(activeHostOps{})
 
-	require.NoError(t, k.Start())
+	require.NoError(t, k.Start(context.Background()))
 	assert.False(t, r.ranContaining("podman stop"), "a node the unit owns is not bounced")
 	assert.True(t, r.ranContaining(".State.Status"), "start waits for the node to run")
 }
@@ -369,9 +369,42 @@ func TestKindStartFailsWhenNodeDoesNotRun(t *testing.T) {
 	k := kindProviderWithRunner(r)
 	k.units = systemd.NewUnitManager(activeHostOps{})
 
-	err := k.Start()
+	err := k.Start(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cluster node cds-kind-control-plane is not running after start")
+}
+
+// TestKindStartNodeWaitHonoursCancel: the up-to-30 s node wait runs under the
+// request ctx, so a cancelled start frees the cluster lock at once (CDS-114).
+func TestKindStartNodeWaitHonoursCancel(t *testing.T) {
+	r := newFakeRunner()
+	r.replies["kind get clusters"] = "cds-kind\n"
+	k := kindProviderWithRunner(r)
+	k.units = systemd.NewUnitManager(activeHostOps{})
+	// the node never comes up: the wait blocks until it is killed
+	k.runner = func(command string) (string, error) {
+		if strings.Contains(command, ".State.Status") {
+			time.Sleep(3 * time.Second)
+			return "", assertErr("node wait timed out")
+		}
+		return r.run(command)
+	}
+	k.runnerCtx = func(ctx context.Context, command string) (string, error) {
+		if strings.Contains(command, ".State.Status") {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		return r.runCtx(ctx, command)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+
+	begin := time.Now()
+	err := k.Start(ctx)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "context canceled")
+	assert.Less(t, time.Since(begin), time.Second, "a cancelled start must not wait out the node wait")
 }
 
 // the node wait polls podman in a real shell until the node is running, and

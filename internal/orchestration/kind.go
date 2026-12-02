@@ -111,7 +111,7 @@ func (k *kindProvider) Build(ctx context.Context, configFile string, report Prog
 	if exists, err := k.clusterExists(); err != nil {
 		return err
 	} else if exists {
-		return bringUpExistingCluster(k.liveStatus(), k.Start, func() error { return k.waitAPIServer(ctx) }, report)
+		return bringUpExistingCluster(k.liveStatus(), func() error { return k.Start(ctx) }, func() error { return k.waitAPIServer(ctx) }, report)
 	}
 
 	if err := reportf(report, "cluster", fmt.Sprintf("Creating kind cluster %s", ClusterName)); err != nil {
@@ -229,8 +229,9 @@ func (k *kindProvider) clusterExists() (bool, error) {
 // Start supervises the (already created) cluster node through its systemd user
 // unit. The node is stopped first so `podman start --attach` in the unit owns
 // it, then the unit is installed and started, and Start returns once the node
-// runs. A unit already active is left as it is.
-func (k *kindProvider) Start() error {
+// runs. A unit already active is left as it is. Cancelling ctx stops the
+// wait for the node, so the cluster lock is freed (CDS-114).
+func (k *kindProvider) Start(ctx context.Context) error {
 	// systemctl start returns 0 before ExecStart fails on a missing node, so
 	// check the cluster exists before installing anything (CDS-099).
 	if exists, err := k.clusterExists(); err != nil {
@@ -244,7 +245,7 @@ func (k *kindProvider) Start() error {
 	// the unit already owns a running node: stopping it again would bounce
 	// the cluster (CDS-103), so only confirm it is up.
 	if k.units.IsActive(kindSupervisionUnit) {
-		return k.waitNodeRunning()
+		return k.waitNodeRunning(ctx)
 	}
 	// The kind node runs on the `kind` podman network; a `podman system reset`
 	// (host maintenance) wipes it. Re-ensure it so start/restart after a reset
@@ -273,7 +274,7 @@ func (k *kindProvider) Start() error {
 	}
 	// systemctl start returns as soon as ExecStart is spawned, before the
 	// node runs: wait for it so rc 0 means the cluster is up (CDS-103).
-	return k.waitNodeRunning()
+	return k.waitNodeRunning(ctx)
 }
 
 // nodeRunningTries and nodeRunningInterval (seconds) bound the wait for the
@@ -284,9 +285,9 @@ const (
 )
 
 // waitNodeRunning polls the control-plane node until podman reports it
-// running, bounded.
-func (k *kindProvider) waitNodeRunning() error {
-	if out, err := k.runner(nodeRunningWaitCommand(nodeRunningTries, nodeRunningInterval)); err != nil {
+// running, bounded, and killed when ctx is cancelled.
+func (k *kindProvider) waitNodeRunning(ctx context.Context) error {
+	if out, err := k.runnerCtx(ctx, nodeRunningWaitCommand(nodeRunningTries, nodeRunningInterval)); err != nil {
 		return cerr.AppendErrorFmt("cluster node %s is not running after start: check `systemctl --user status %s`: %s", err, ControlPlaneNode, kindSupervisionUnit, out)
 	}
 	return nil
