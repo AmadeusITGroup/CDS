@@ -189,12 +189,13 @@ func newRegistryEnv(user, password, owner string) registryEnv {
 // devcontainer so it can use the cluster and registry: the cluster kubeconfig
 // is installed at root's and the container user's default kubeconfig path, the
 // registry CA in the container's per-registry trust directory, and the
-// CDS_REGISTRY_* env in a 0600 file in the container user's home.
+// CDS_REGISTRY_* env in a 0600 file in the container user's home and, for a
+// non-root container user, also in root's (postCreateCommand runs as root).
 //
-// Root writes only root-owned paths (/root/.kube, /etc/containers/certs.d,
-// /etc/profile.d). Every write into the container user's home runs AS that
-// user: root following a link the user planted in a dir the user owns would
-// let the user take any root file.
+// Root writes only root-owned paths (/root/.kube, /root/.config/cds,
+// /etc/containers/certs.d, /etc/profile.d). Every write into the container
+// user's home runs AS that user: root following a link the user planted in a
+// dir the user owns would let the user take any root file.
 //
 // kubeconfig is the cluster kubeconfig, caCert the registry CA PEM and owner
 // the container user (remoteUser, empty means root); each step is skipped when
@@ -229,6 +230,16 @@ func containerDecorationCommands(kubeconfig, caCert, owner string, reg registryE
 			script: installRegistryEnvScript(reg),
 			user:   userOrRoot(reg.owner),
 		})
+		// postCreateCommand runs as root (BD-04): like the kubeconfig, root
+		// also gets its own 0600 copy, in its own home (CDS-118).
+		if !isRootUser(reg.owner) {
+			rootReg := reg
+			rootReg.owner = engine.KRootUsr
+			cmds = append(cmds, decorationCommand{
+				info:   "Exporting registry environment for root in container",
+				script: installRegistryEnvScript(rootReg),
+			})
+		}
 	}
 	return cmds
 }

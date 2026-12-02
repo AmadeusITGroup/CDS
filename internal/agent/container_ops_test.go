@@ -666,9 +666,9 @@ func TestBuildDecorationCommandsWritesUserHomeAsRemoteUser(t *testing.T) {
 	events, err := buildDecorationCommands(spec)
 	require.NoError(t, err)
 
-	// root kubeconfig, user kubeconfig, legacy cleanup, registry env
-	require.Len(t, events, 4)
-	for i, want := range []string{"root", "dev", "root", "dev"} {
+	// root kubeconfig, user kubeconfig, legacy cleanup, registry env (user, then root's copy)
+	require.Len(t, events, 5)
+	for i, want := range []string{"root", "dev", "root", "dev", "root"} {
 		assert.Contains(t, events[i].Cmd(), "exec -u "+want+" ", i)
 	}
 }

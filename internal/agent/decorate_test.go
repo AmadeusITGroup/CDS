@@ -169,7 +169,7 @@ func TestDecorationRootNeverWritesUserHome(t *testing.T) {
 		cmds := containerDecorationCommands("KC", "CA", owner, newRegistryEnv("cdsabc", "secret", owner))
 		var asUser []string
 		for _, dc := range cmds {
-			if dc.runAs() == "root" && owner == "dev" {
+			if dc.runAs() == "root" && owner == "dev" && !strings.Contains(dc.script, "u='root'") {
 				assert.NotContains(t, dc.script, "$home", "%s: %s runs as root", owner, dc.info)
 			}
 			assert.NotContains(t, dc.script, "chown", "%s: %s", owner, dc.info)
@@ -240,11 +240,17 @@ func TestEnsureOrchestrationSkipsIngressWhenNotRequested(t *testing.T) {
 func TestContainerDecorationIncludesRegistryEnv(t *testing.T) {
 	reg := newRegistryEnv("cdsabc", "secret", "dev")
 	cmds := containerDecorationCommands("KC", "CA", "dev", reg)
-	// kubeconfig (root + user) + trust + legacy cleanup + registry env
-	require.Len(t, cmds, 5)
+	// kubeconfig (root + user) + trust + legacy cleanup + registry env (user + root)
+	require.Len(t, cmds, 6)
 	// the old world-readable profile script is removed, as root
 	assert.Equal(t, kRemoveLegacyRegistryEnvScript, cmds[3].script)
 	assert.Equal(t, "root", cmds[3].runAs())
+	// root gets its own copy in its own home (CDS-118: postCreate runs as root)
+	rootCopy := cmds[5]
+	assert.Equal(t, "root", rootCopy.runAs())
+	assert.Contains(t, rootCopy.script, "u='root'")
+	assert.Contains(t, rootCopy.script, "CDS_REGISTRY_PWD=secret")
+	assert.NotContains(t, rootCopy.script, "'dev'")
 	last := cmds[4]
 	assert.Equal(t, "dev", last.runAs())
 	assert.Contains(t, last.script, "CDS_REGISTRY_NAME=registry.cds.internal")
