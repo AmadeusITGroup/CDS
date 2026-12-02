@@ -426,6 +426,20 @@ func (s *containerServiceServer) ensureAndResolveDecoration(
 // It is best effort and never returns an error that should fail the build: a
 // rebuild succeeds even if re-decoration of some container does not.
 func (s *grpcServer) redecorateContainers(ctx context.Context, report deployProgressReporter) {
+	s.redecorate(ctx, report, s.containerRunning)
+}
+
+// redecorateContainer re-decorates the named container when its recorded
+// deployment requested orchestration. A start calls it: a container stopped
+// during a cluster or registry rebuild was skipped then, and still holds the
+// old kubeconfig and CA (CDS-111). Best effort, like redecorateContainers.
+func (s *grpcServer) redecorateContainer(ctx context.Context, name string, report deployProgressReporter) {
+	s.redecorate(ctx, report, func(n string) bool { return n == name })
+}
+
+// redecorate re-decorates the orchestrated deployments whose container name
+// matches.
+func (s *grpcServer) redecorate(ctx context.Context, report deployProgressReporter, match func(name string) bool) {
 	deployed, ok := s.orchestratedDeployments()
 	if !ok {
 		return
@@ -434,7 +448,7 @@ func (s *grpcServer) redecorateContainers(ctx context.Context, report deployProg
 	var kubeconfig, registryCA, registryUser, registryPassword string
 	for _, d := range deployed {
 		oc := d.oc
-		if !s.containerRunning(d.name) {
+		if !match(d.name) {
 			continue
 		}
 

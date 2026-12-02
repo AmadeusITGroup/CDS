@@ -54,6 +54,8 @@ func (s *containerServiceServer) StartContainer(ctx context.Context, req *cdspb.
 	if err := s.core.containerOps().StartContainer(req.GetContainerName()); err != nil {
 		return nil, status.Errorf(codes.Internal, "start container %s: %v", req.GetContainerName(), err)
 	}
+	// a rebuild while it was stopped left it the old kubeconfig and CA (CDS-111)
+	s.core.redecorateContainer(ctx, req.GetContainerName(), nil)
 	return &cdspb.StartContainerResponse{Output: fmt.Sprintf("Container %s started", req.GetContainerName())}, nil
 }
 

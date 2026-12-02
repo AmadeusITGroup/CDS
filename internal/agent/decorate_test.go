@@ -796,3 +796,45 @@ func TestEnsureAndResolveDecorationRedecoratesOnRotatedCA(t *testing.T) {
 		})
 	}
 }
+
+// TestStartContainerRedecoratesAfterClusterRebuild: a container stopped while
+// the cluster is rebuilt is skipped by the rebuild's re-decoration, so starting
+// it again installs the new cluster's kubeconfig (CDS-111).
+func TestStartContainerRedecoratesAfterClusterRebuild(t *testing.T) {
+	cluster := &mockClusterOps{kubeconfig: "OLDKC"}
+	containers := &mockContainerOps{containers: bo.Containers{{Name: "dev-0", Status: bo.KContainerStatusExited}}}
+	srv, err := newgrpcServer(NewConfig(
+		withStagingDir(t.TempDir()),
+		withStateDir(t.TempDir()),
+		withContainerOps(containers),
+		withClusterOps(cluster),
+		withRegistryOps(&mockRegistryOps{ca: "CA", user: "u", pass: "p"}),
+	))
+	require.NoError(t, err)
+	require.NoError(t, srv.deployments().save(&cdspb.DeployContainerRequest{
+		ContainerName: "dev-0", ProjectName: "a", DevcontainerConfig: []byte(kOrchestratedConfig),
+	}))
+
+	// stopped dev-0 -> rebuild: the rebuild skips it
+	cluster.kubeconfig = "NEWKC"
+	require.NoError(t, newClusterServiceServer(srv).BuildCluster(&cdspb.BuildClusterRequest{}, &mockBuildStream{}))
+	require.Empty(t, containers.execScripts, "a stopped container is not re-decorated by the rebuild")
+
+	// -> start: dev-0 gets the new kubeconfig
+	containers.containers[0].Status = bo.KContainerStatusRunning
+	_, err = (&containerServiceServer{core: srv}).StartContainer(context.Background(), &cdspb.StartContainerRequest{ContainerName: "dev-0"})
+	require.NoError(t, err)
+	assert.Equal(t, "dev-0", containers.lastStarted)
+	assert.Contains(t, strings.Join(containers.execScripts, "\n"), "NEWKC", "dev-0 gets the rebuilt cluster's kubeconfig on start")
+}
+
+// TestStartContainerLeavesUnorchestratedAlone: a container whose deployment
+// did not request orchestration is only started.
+func TestStartContainerLeavesUnorchestratedAlone(t *testing.T) {
+	containers := &mockContainerOps{}
+	srv := newTestServer(t, containers)
+	_, err := (&containerServiceServer{core: srv}).StartContainer(context.Background(), &cdspb.StartContainerRequest{ContainerName: "dev-0"})
+	require.NoError(t, err)
+	assert.Equal(t, "dev-0", containers.lastStarted)
+	assert.Empty(t, containers.execScripts)
+}
